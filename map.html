@@ -1,0 +1,357 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Route Viewer</title>
+
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.6.0/mapbox-gl.css" rel="stylesheet" />
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.6.0/mapbox-gl.js"></script>
+
+  <style>
+    body { margin: 0; padding: 0; }
+    #map { width: 100vw; height: 100vh; }
+    #nav-controls {
+      position: absolute;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      background: #fff;
+      padding: 10px 14px;
+      border-radius: 24px;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.2);
+    }
+    #nav-controls button {
+      padding: 10px 20px;
+      border: none;
+      border-radius: 20px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.2s, color 0.2s;
+    }
+    #start-btn {
+      background: #4264fb;
+      color: #fff;
+    }
+    #start-btn:hover { background: #3353e0; }
+    #stop-btn {
+      background: #eee;
+      color: #333;
+    }
+    #stop-btn:hover { background: #e0e0e0; }
+    #stop-btn.hidden { display: none; }
+    #location-status {
+      font-size: 12px;
+      color: #666;
+      max-width: 140px;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="nav-controls">
+    <span id="location-status">Allow location to start</span>
+    <button id="start-btn">Start</button>
+    <button id="stop-btn" class="hidden">Stop</button>
+  </div>
+
+  <script>
+    // --- API keys: only your Mapbox token is needed for this page ---
+    // • Mapbox token (below): for loading the map tiles. Get one at mapbox.com.
+    // • Geolocation (your position): no API key. The browser uses GPS/Wi‑Fi/cell;
+    //   the user just has to allow location when prompted. Works over HTTPS or localhost.
+    mapboxgl.accessToken = "pk.eyJ1Ijoib2Nvbm5vcmxpYW0iLCJhIjoiY21qZzQ4ZzcyMHUwZDNkcXpxeXFucDFjYSJ9.jDT-U0Cx4SYsrBJCK2fDHQ";
+
+    // 2) Read route name from URL: map.html?route=test-route
+    const params = new URLSearchParams(window.location.search);
+    const routeName = params.get("route") || "test-route";
+    const geojsonUrl = `${routeName}.geojson`;
+
+    // Fallback route (same as test-route.geojson) so polyline shows even when fetch fails
+    const DEFAULT_ROUTE = {"type":"FeatureCollection","features":[{"type":"Feature","properties":{"Turnabout":""},"geometry":{"type":"Point","coordinates":[-6.58282,53.376291]}},{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[-6.582083,53.376494]}},{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[-6.582083,53.376498],[-6.58283,53.376285],[-6.582347,53.375646],[-6.582658,53.375532],[-6.581878,53.374497],[-6.581852,53.374359],[-6.581924,53.374272],[-6.583001,53.373681],[-6.583486,53.373555],[-6.583975,53.373425],[-6.584272,53.373267],[-6.584431,53.373011],[-6.58379,53.37266]]}},{"type":"Feature","properties":{"Reverse":""},"geometry":{"type":"Point","coordinates":[-6.582349,53.375645]}}]};
+
+    // 3) Create the map
+    const map = new mapboxgl.Map({
+      container: "map",
+      style: "mapbox://styles/mapbox/streets-v12",
+      center: [-6.582098007202148, 53.37649336137619], // default (Dublin-ish) - will auto-fit later
+      zoom: 12
+    });
+
+    map.addControl(new mapboxgl.NavigationControl());
+
+    // --- Live navigation (Google Maps–style follow) ---
+    const FOLLOW_ZOOM = 17;
+    const FOLLOW_PITCH = 40;
+    const EASE_DURATION = 1200;
+    const MIN_MOVE_M = 4;
+    let watchId = null;
+    let followMode = false;
+    let lastLngLat = null;
+    let lastBearing = null;
+    let easeInProgress = false;
+    let deviceHeading = null;        // compass heading from Device Orientation API (0–360)
+    let orientationListener = null;
+
+    // Arrow image for “you” marker. Mapbox needs power-of-2 size and no pixelRatio mismatch.
+    function createArrowImage() {
+      const size = 32;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      const cx = size / 2, cy = size / 2;
+      const w = 6, h = 14;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - h);
+      ctx.lineTo(cx + w, cy + h);
+      ctx.lineTo(cx + 2, cy + 3);
+      ctx.lineTo(cx - 2, cy + 3);
+      ctx.lineTo(cx - w, cy + h);
+      ctx.closePath();
+      ctx.fillStyle = "#4264fb";
+      ctx.fill();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      return ctx.getImageData(0, 0, size, size);
+    }
+
+    // Single load handler: user marker + route (embedded so polyline always shows)
+    map.on("load", () => {
+      map.addImage("userArrow", createArrowImage(), { pixelRatio: 1 });
+      map.addSource("userLocation", {
+        type: "geojson",
+        data: { type: "Feature", properties: { heading: 0 }, geometry: { type: "Point", coordinates: [0, 0] } }
+      });
+      map.addLayer({
+        id: "userLocationPulse",
+        type: "circle",
+        source: "userLocation",
+        paint: {
+          "circle-radius": 18,
+          "circle-color": "rgba(66, 100, 251, 0.25)",
+          "circle-stroke-width": 0
+        }
+      });
+      map.addLayer({
+        id: "userLocationArrow",
+        type: "symbol",
+        source: "userLocation",
+        layout: {
+          "icon-image": "userArrow",
+          "icon-size": 0.9,
+          "icon-rotate": ["get", "heading"],
+          "icon-allow-overlap": true,
+          "icon-ignore-placement": true
+        }
+      });
+
+      map.addSource("routeData", { type: "geojson", data: DEFAULT_ROUTE });
+      map.addLayer({
+        id: "routeLine",
+        type: "line",
+        source: "routeData",
+        filter: ["==", ["geometry-type"], "LineString"],
+        paint: { "line-color": "#4264fb", "line-width": 6 }
+      });
+      map.addLayer({
+        id: "routePoints",
+        type: "circle",
+        source: "routeData",
+        filter: ["==", ["geometry-type"], "Point"],
+        paint: { "circle-radius": 8, "circle-color": "#ff6b00" }
+      });
+
+      const bounds = new mapboxgl.LngLatBounds();
+      const addCoords = (geom) => {
+        if (!geom) return;
+        if (geom.type === "Point") bounds.extend(geom.coordinates);
+        if (geom.type === "LineString") geom.coordinates.forEach(c => bounds.extend(c));
+      };
+      DEFAULT_ROUTE.features.forEach(ft => addCoords(ft.geometry));
+      if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 60 });
+
+      map.on("click", "routePoints", (e) => {
+        const f = e.features[0];
+        const coords = f.geometry.coordinates.slice();
+        const props = f.properties || {};
+        const title = props.title || props.name || "Manoeuvre";
+        const desc = props.description || props.note || "";
+        new mapboxgl.Popup().setLngLat(coords).setHTML(`<strong>${title}</strong><br/>${desc}`).addTo(map);
+      });
+      map.on("mouseenter", "routePoints", () => { map.getCanvas().style.cursor = "pointer"; });
+      map.on("mouseleave", "routePoints", () => { map.getCanvas().style.cursor = ""; });
+
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          updateUserLocation(pos.coords.longitude, pos.coords.latitude, null);
+          statusEl.textContent = "Tap Start to follow";
+        },
+        () => { statusEl.textContent = "Allow location to start"; },
+        { enableHighAccuracy: true, maximumAge: 60000 }
+      );
+
+      fetch(geojsonUrl).then(res => res.ok ? res.json() : null).then(data => {
+        if (data && map.getSource("routeData")) map.getSource("routeData").setData(data);
+      }).catch(() => {});
+    });
+
+    function distanceMeters(a, b) {
+      const R = 6371000; // Earth radius in m
+      const dLat = (b.lat - a.lat) * Math.PI / 180;
+      const dLon = (b.lng - a.lng) * Math.PI / 180;
+      const lat1 = a.lat * Math.PI / 180, lat2 = b.lat * Math.PI / 180;
+      const x = Math.sin(dLat/2)**2 + Math.cos(lat1)*Math.cos(lat2)*Math.sin(dLon/2)**2;
+      return 2 * R * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+    }
+
+    function updateUserLocation(lng, lat, heading) {
+      const coords = [lng, lat];
+      // Prefer device compass; fall back to movement-based heading
+      const displayHeading = (deviceHeading != null && !isNaN(deviceHeading))
+        ? deviceHeading
+        : (heading != null && !isNaN(heading)) ? heading : (lastBearing != null ? lastBearing : 0);
+      if (map.getSource("userLocation")) {
+        map.getSource("userLocation").setData({
+          type: "Feature",
+          properties: { heading: displayHeading },
+          geometry: { type: "Point", coordinates: coords }
+        });
+      }
+      if (followMode) {
+        const useBearing = (deviceHeading != null && !isNaN(deviceHeading))
+          ? deviceHeading
+          : (() => {
+              const moved = lastLngLat ? distanceMeters(lastLngLat, { lng, lat }) : MIN_MOVE_M + 1;
+              const newBearing = (heading != null && !isNaN(heading)) ? heading : (lastBearing != null ? lastBearing : map.getBearing());
+              if (moved >= MIN_MOVE_M) lastBearing = newBearing;
+              return moved >= MIN_MOVE_M ? newBearing : (lastBearing != null ? lastBearing : map.getBearing());
+            })();
+        map.easeTo({
+          center: coords,
+          bearing: useBearing,
+          zoom: FOLLOW_ZOOM,
+          pitch: FOLLOW_PITCH,
+          duration: easeInProgress ? EASE_DURATION * 0.6 : EASE_DURATION
+        });
+        easeInProgress = true;
+      }
+      lastLngLat = { lng, lat };
+    }
+
+    function computeBearing(from, to) {
+      const dLon = (to.lng - from.lng) * Math.PI / 180;
+      const lat1 = from.lat * Math.PI / 180;
+      const lat2 = to.lat * Math.PI / 180;
+      const y = Math.sin(dLon) * Math.cos(lat2);
+      const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+      let bearing = Math.atan2(y, x) * 180 / Math.PI;
+      return (bearing + 360) % 360;
+    }
+
+    const statusEl = document.getElementById("location-status");
+    const startBtn = document.getElementById("start-btn");
+    const stopBtn = document.getElementById("stop-btn");
+
+    function startCompass() {
+      function onOrientation(e) {
+        if (e.alpha == null || isNaN(e.alpha)) return;
+        let a = e.alpha;
+        if (a < 0) a += 360;
+        deviceHeading = a;
+        if (lastLngLat && map.getSource("userLocation")) {
+          map.getSource("userLocation").setData({
+            type: "Feature",
+            properties: { heading: deviceHeading },
+            geometry: { type: "Point", coordinates: [lastLngLat.lng, lastLngLat.lat] }
+          });
+        }
+        // Map swivels with you: rotate map to match device heading in follow mode
+        if (followMode) {
+          map.setBearing(deviceHeading);
+        }
+      }
+      if (typeof DeviceOrientationEvent !== "undefined" && DeviceOrientationEvent.requestPermission) {
+        DeviceOrientationEvent.requestPermission()
+          .then((perm) => {
+            if (perm === "granted") {
+              orientationListener = onOrientation;
+              window.addEventListener("deviceorientation", orientationListener);
+            }
+          })
+          .catch(() => {});
+      } else {
+        orientationListener = onOrientation;
+        window.addEventListener("deviceorientation", orientationListener);
+      }
+    }
+
+    function stopCompass() {
+      if (orientationListener) {
+        window.removeEventListener("deviceorientation", orientationListener);
+        orientationListener = null;
+      }
+      deviceHeading = null;
+    }
+
+    startBtn.addEventListener("click", () => {
+      if (watchId != null) return;
+      statusEl.textContent = "Getting location…";
+      followMode = true;
+      easeInProgress = false;
+      startBtn.classList.add("hidden");
+      stopBtn.classList.remove("hidden");
+      startCompass();
+
+      if (lastLngLat) {
+        const bearing = deviceHeading != null ? deviceHeading : (lastBearing != null ? lastBearing : map.getBearing());
+        map.easeTo({
+          center: [lastLngLat.lng, lastLngLat.lat],
+          zoom: FOLLOW_ZOOM,
+          pitch: FOLLOW_PITCH,
+          bearing,
+          duration: 800
+        });
+      }
+
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const lng = pos.coords.longitude;
+          const lat = pos.coords.latitude;
+          let heading = null;
+          if (lastLngLat) {
+            heading = computeBearing(lastLngLat, { lng, lat });
+          }
+          updateUserLocation(lng, lat, heading);
+          statusEl.textContent = "Following you";
+        },
+        (err) => {
+          statusEl.textContent = err.code === 1 ? "Location denied" : "Location error";
+          console.warn("Geolocation error", err);
+        },
+        { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
+      );
+    });
+
+    stopBtn.addEventListener("click", () => {
+      if (watchId != null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+      }
+      stopCompass();
+      followMode = false;
+      easeInProgress = false;
+      startBtn.classList.remove("hidden");
+      stopBtn.classList.add("hidden");
+      statusEl.textContent = "Stopped";
+    });
+
+  </script>
+</body>
+</html>
